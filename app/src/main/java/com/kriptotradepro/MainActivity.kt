@@ -1,0 +1,1172 @@
+package com.kriptotradepro
+
+import android.os.Bundle
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import android.os.Build
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import java.net.URL
+import java.text.DecimalFormat
+import kotlin.math.max
+import kotlin.math.min
+
+private val Black = Color(0xFF050505)
+private val Panel = Color(0xFF151515)
+private val Yellow = Color(0xFFFFD400)
+private val White = Color(0xFFF5F5F5)
+private val Muted = Color(0xFF9A9A9A)
+private val Green = Color(0xFF38D996)
+private val Red = Color(0xFFFF6868)
+private val fmt = DecimalFormat("#,##0.########")
+
+data class Coin(val symbol: String, val price: Double, val change: Double, val volume: Double, val score: Int)
+data class Position(val symbol: String, val entry: Double, val qty: Double, val openedAt: Long)
+data class ClosedTrade(val symbol: String, val pnl: Double, val percent: Double, val closedAt: Long)
+data class Candle(val open: Double, val high: Double, val low: Double, val close: Double, val volume: Double)
+data class Opportunity(val coin: Coin, val periodChange: Double, val rsi: Double, val score: Int, val risk: String)
+data class MacroData(
+    val usdTry: Double? = null, val eurTry: Double? = null,
+    val goldGramTry: Double? = null, val goldChange: Double? = null,
+    val bistVolume: Double? = null, val bistChange: Double? = null
+)
+internal data class ParibuDashboardData(
+    val assets: List<ParibuApi.AssetBalance>,
+    val openOrders: List<ParibuApi.ActivityRow>,
+    val trades: List<ParibuApi.ActivityRow>,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+class MainActivity : ComponentActivity() {
+    private lateinit var paperPrefs: android.content.SharedPreferences
+    private val backupLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
+        if (uri != null) try {
+            contentResolver.openOutputStream(uri)?.use { it.write(exportPaperPrefs(paperPrefs).toByteArray(Charsets.UTF_8)) }
+            Toast.makeText(this, "Yedek dosyası oluşturuldu.", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) { Toast.makeText(this, "Yedek oluşturulamadı: ${e.message}", Toast.LENGTH_LONG).show() }
+    }
+    private val restoreLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) try {
+            val json = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: error("Dosya okunamadı")
+            importPaperPrefs(paperPrefs, json)
+            Toast.makeText(this, "Yedek geri yüklendi. Uygulama yenileniyor.", Toast.LENGTH_LONG).show()
+            recreate()
+        } catch (e: Exception) { Toast.makeText(this, "Yedek geri yüklenemedi: ${e.message}", Toast.LENGTH_LONG).show() }
+    }
+    private val updateApkLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) try {
+            val install = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(install)
+        } catch (e: Exception) { Toast.makeText(this, "APK açılamadı: ${e.message}", Toast.LENGTH_LONG).show() }
+    }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("paper", MODE_PRIVATE)
+        paperPrefs = prefs
+        setContent {
+            var coins by remember { mutableStateOf<List<Coin>>(emptyList()) }
+            var positions by remember { mutableStateOf(decodePositions(prefs.getString("bg_positions", "[]") ?: "[]")) }
+            var cash by remember { mutableDoubleStateOf(prefs.getFloat("bg_cash", 10000f).toDouble()) }
+            var running by remember { mutableStateOf(prefs.getBoolean("bot_active", false)) }
+            var loading by remember { mutableStateOf(false) }
+            var message by remember { mutableStateOf("Piyasa verisi bekleniyor…") }
+            var search by remember { mutableStateOf("") }
+            var selectedCoin by remember { mutableStateOf<String?>(null) }
+            var settingsOpen by remember { mutableStateOf(false) }
+            var paribuCenterOpen by remember { mutableStateOf(false) }
+            var opportunityOpen by remember { mutableStateOf(false) }
+            var showResetConfirm by remember { mutableStateOf(false) }
+            var macro by remember { mutableStateOf(MacroData()) }
+            var buyDialogSymbol by remember { mutableStateOf<String?>(null) }
+            var buyAmount by remember { mutableStateOf("100") }
+            var buyError by remember { mutableStateOf("") }
+
+            suspend fun refresh() {
+                loading = true
+                try {
+                    coins = withContext(Dispatchers.IO) { fetchCoins() }
+                    positions = decodePositions(prefs.getString("bg_positions", "[]") ?: "[]")
+                    cash = prefs.getFloat("bg_cash", 10000f).toDouble()
+                    message = "${coins.size} USDT coin ve altcoin listelendi"
+                } catch (e: Exception) { message = "Bağlantı hatası: ${e.message ?: "veri alınamadı"}" }
+                finally { loading = false }
+            }
+            LaunchedEffect(Unit) { while (true) { refresh(); delay(30_000) } }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    macro = withContext(Dispatchers.IO) { fetchMacroData() }
+                    delay(300_000)
+                }
+            }
+
+            val marketValue = positions.sumOf { p -> p.qty * (coins.firstOrNull { it.symbol == p.symbol }?.price ?: p.entry) }
+            val equity = cash + marketValue
+            val totalPnl = equity - 10000.0
+            val visibleCoins = coins.filter { it.symbol.contains(search.trim().uppercase()) }
+            val positionRows = positions.take(12).chunked(4)
+
+            MaterialTheme(colorScheme = darkColorScheme(background = Black, surface = Panel, primary = Yellow, onBackground = White, onSurface = White)) {
+                when {
+                    paribuCenterOpen -> ParibuTradeCenterScreen(
+                        onBack = { paribuCenterOpen = false },
+                        onRefresh = {
+                            val secure = secureParibuPrefs(this@MainActivity)
+                            val key = secure.getString("api_key", "").orEmpty()
+                            val secret = secure.getString("api_secret", "").orEmpty()
+                            coroutineScope {
+                                val a = async(Dispatchers.IO) { ParibuApi.testConnection(key, secret) }
+                                val o = async(Dispatchers.IO) { ParibuApi.getOpenOrders(key, secret) }
+                                val t = async(Dispatchers.IO) { ParibuApi.getTradeHistory(key, secret) }
+                                ParibuDashboardData(a.await().assets, o.await().rows, t.await().rows)
+                            }
+                        }
+                    )
+                    settingsOpen -> SettingsScreen(
+                        prefs = prefs,
+                        onBack = { settingsOpen = false },
+                        onReset = { showResetConfirm = true },
+                        onBackup = { backupLauncher.launch("KriptoTradePro-Yedek-${java.text.SimpleDateFormat("yyyyMMdd-HHmm", java.util.Locale.US).format(java.util.Date())}.json") },
+                        onRestore = { restoreLauncher.launch(arrayOf("application/json", "text/json", "application/octet-stream")) },
+                        onUpdate = { updateApkLauncher.launch(arrayOf("application/vnd.android.package-archive", "application/octet-stream")) },
+                        onStopBot = {
+                            stopService(Intent(this@MainActivity, MarketMonitorService::class.java))
+                            running = false
+                            prefs.edit().putBoolean("bot_active", false).apply()
+                        }
+                    )
+                    opportunityOpen -> OpportunityScreen(
+                        onBack = { opportunityOpen = false },
+                        onOpenCoin = { symbol -> opportunityOpen = false; selectedCoin = symbol }
+                    )
+                    selectedCoin != null -> CoinDetailScreen(
+                        symbol = selectedCoin!!,
+                        coin = coins.firstOrNull { it.symbol == selectedCoin },
+                        owned = positions.firstOrNull { it.symbol == selectedCoin },
+                        onBack = { selectedCoin = null },
+                        onBuy = { buyDialogSymbol = selectedCoin; buyAmount = "100"; buyError = "" },
+                        onSell = { sellCoin(selectedCoin!!, coins, positions, cash, prefs) { newPositions, newCash -> positions = newPositions; cash = newCash } }
+                    )
+                    else -> Column(Modifier.fillMaxSize().background(Black).padding(horizontal = 14.dp, vertical = 12.dp)) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column {
+                                Text("KRİPTO TRADE PRO", color = Yellow, fontWeight = FontWeight.Black, fontSize = 20.sp)
+                                Text("PAPER TRADING • SANAL PORTFÖY", color = Muted, fontSize = 10.sp, letterSpacing = 1.sp)
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("🇹🇷", fontSize = 24.sp)
+                                TextButton(onClick = { settingsOpen = true }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) { Text("⚙ AYARLAR", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+                            }
+                        }
+                        Spacer(Modifier.height(7.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            MacroTile("DOLAR / TL • GÜNLÜK", macro.usdTry?.let { "₺${fmt.format(it)}" } ?: "—", null, Modifier.weight(1f))
+                            MacroTile("EURO / TL • GÜNLÜK", macro.eurTry?.let { "₺${fmt.format(it)}" } ?: "—", null, Modifier.weight(1f))
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            MacroTile("GRAM ALTIN • TAHMİNİ", macro.goldGramTry?.let { "₺${fmt.format(it)}" } ?: "—", macro.goldChange, Modifier.weight(1f))
+                            MacroTile("BIST 100 • GÜNLÜK HACİM", macro.bistVolume?.let { formatCompact(it) } ?: "—", macro.bistChange, Modifier.weight(1f))
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Metric("SANAL TOPLAM", "$${fmt.format(equity)}", White, Modifier.weight(1f))
+                            Metric("TOPLAM K/Z", "${if (totalPnl >= 0) "+" else ""}$${fmt.format(totalPnl)}", if (totalPnl >= 0) Green else Red, Modifier.weight(1f))
+                        }
+                        Spacer(Modifier.height(7.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Metric("KULLANILABİLİR", "$${fmt.format(cash)}", Yellow, Modifier.weight(1f))
+                            Metric("ALINAN COİN", "${positions.size} / 12", White, Modifier.weight(1f))
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Button(onClick = {
+                            val intent = Intent(this@MainActivity, MarketMonitorService::class.java)
+                            if (running) { stopService(intent); running = false; prefs.edit().putBoolean("bot_active", false).apply() }
+                            else {
+                                if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7302)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent) else startService(intent)
+                                running = true; prefs.edit().putBoolean("bot_active", true).apply()
+                            }
+                        }, colors = ButtonDefaults.buttonColors(containerColor = Yellow, contentColor = Black), modifier = Modifier.fillMaxWidth()) {
+                            Text(if (running) "BOTU DURAKLAT" else "ARKA PLAN BOTUNU BAŞLAT", fontWeight = FontWeight.Bold)
+                        }
+                        val bgScan = prefs.getLong("bg_last_scan", 0L)
+                        val bgScanText = if (bgScan > 0L) java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(bgScan)) else "henüz yok"
+                        Text("$message • Son arka plan taraması: $bgScanText", color = Muted, fontSize = 9.sp, modifier = Modifier.padding(vertical = 5.dp))
+                        Text("Arka plan servisi bildirim çubuğunda görünür. Android pil kısıtlamaları çalışmayı etkileyebilir.", color = Yellow, fontSize = 9.sp)
+                        OutlinedButton(onClick = { opportunityOpen = true }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.outlinedButtonColors(contentColor = Yellow)) {
+                            Text("✦ FIRSAT MERKEZİ • COİN ARAŞTIR", fontWeight = FontWeight.Bold)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Button(onClick = { paribuCenterOpen = true }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF202A27), contentColor = Green)) {
+                            Text("▣ PARİBU İŞLEM MERKEZİ • HESABIMI TAKİP ET", fontWeight = FontWeight.Bold)
+                        }
+
+                        val dailyGainers = coins.sortedByDescending { it.change }.take(5)
+                        val dailyLosers = coins.sortedBy { it.change }.take(5)
+                        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp), contentPadding = PaddingValues(top = 7.dp, bottom = 10.dp)) {
+                            item {
+                                DailyMoversCompact(
+                                    gainers = dailyGainers,
+                                    losers = dailyLosers,
+                                    onOpen = { selectedCoin = it }
+                                )
+                            }
+                            item {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text("ALINAN COİNLER", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text("${positions.size} / 12", color = Muted, fontSize = 10.sp)
+                                }
+                                Text("Sanal olarak aldığın coinleri buradan takip edip satabilirsin.", color = Muted, fontSize = 9.sp)
+                            }
+                            if (positions.isEmpty()) item { Surface(color = Panel, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) { Text("Henüz alınan coin yok. Coin listesinden AL seçebilirsin.", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(14.dp)) } }
+                            items(positionRows) { rowPositions ->
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    rowPositions.forEach { p ->
+                                        val current = coins.firstOrNull { it.symbol == p.symbol }?.price ?: p.entry
+                                        PositionCard(p, current, onOpen = { selectedCoin = p.symbol }, onSell = { sellCoin(p.symbol, coins, positions, cash, prefs) { np, nc -> positions = np; cash = nc } }, modifier = Modifier.weight(1f))
+                                    }
+                                    repeat(4 - rowPositions.size) { Spacer(Modifier.weight(1f)) }
+                                }
+                            }
+                            item {
+                                Divider(color = Color(0xFF333333), modifier = Modifier.padding(vertical = 5.dp))
+                                Text("COİN / ALTCOİN LİSTESİ", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                Text("Bir coine dokunarak detaylı grafik ve teknik analiz ekranını aç.", color = Muted, fontSize = 9.sp, modifier = Modifier.padding(top = 2.dp, bottom = 6.dp))
+                                OutlinedTextField(value = search, onValueChange = { search = it }, modifier = Modifier.fillMaxWidth(), placeholder = { Text("Coin ara: BTC, ETH, SOL…", color = Muted) }, singleLine = true, colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Yellow, unfocusedBorderColor = Color.DarkGray, focusedTextColor = White, unfocusedTextColor = White, cursorColor = Yellow))
+                            }
+                            items(visibleCoins) { c ->
+                                val owned = positions.any { it.symbol == c.symbol }
+                                CoinRow(c, owned, onOpen = { selectedCoin = c.symbol }, onBuy = { buyDialogSymbol = c.symbol; buyAmount = "100"; buyError = "" }, onSell = { sellCoin(c.symbol, coins, positions, cash, prefs) { np, nc -> positions = np; cash = nc } })
+                            }
+                            item {
+                                Divider(color = Color(0xFF333333), modifier = Modifier.padding(top = 5.dp))
+                                Row(Modifier.fillMaxWidth().padding(top = 7.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text("Açık: ${positions.size}  •  Kapanan: ${prefs.getInt("bg_closed_count", 0)}", color = Muted, fontSize = 10.sp)
+                                    Text("GERÇEK EMİR GÖNDERİLMEZ", color = Yellow, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (buyDialogSymbol != null) AlertDialog(
+                    onDismissRequest = { buyDialogSymbol = null },
+                    title = { Text("Sanal al • $buyDialogSymbol") },
+                    text = {
+                        Column {
+                            Text("Almak istediğin tutarı USDT olarak gir. Onaylamadan işlem yapılmaz.", color = Muted, fontSize = 12.sp)
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(value = buyAmount, onValueChange = { buyAmount = it; buyError = "" }, label = { Text("Alım tutarı (USDT)") }, singleLine = true)
+                            if (buyError.isNotBlank()) Text(buyError, color = Red, fontSize = 11.sp)
+                            Text("Kullanılabilir bakiye: $${fmt.format(cash)}", color = Muted, fontSize = 10.sp)
+                        }
+                    },
+                    confirmButton = { TextButton(onClick = {
+                        val amount = buyAmount.replace(",", ".").toDoubleOrNull()
+                        if (amount == null || amount <= 0.0) buyError = "Geçerli bir tutar gir."
+                        else {
+                            val result = buyCoin(buyDialogSymbol!!, amount, coins, positions, cash, prefs) { np, nc -> positions = np; cash = nc }
+                            if (result.isBlank()) buyDialogSymbol = null else buyError = result
+                        }
+                    }) { Text("ALIMI ONAYLA", color = Green) } },
+                    dismissButton = { TextButton(onClick = { buyDialogSymbol = null }) { Text("İPTAL") } }
+                )
+                if (showResetConfirm) AlertDialog(
+                    onDismissRequest = { showResetConfirm = false },
+                    title = { Text("Tüm işlemler sıfırlansın mı?") },
+                    text = { Text("Sanal bakiye 10.000 USDT yapılacak; açık pozisyonlar ve işlem geçmişi silinecek. Diğer ayarlar korunur.") },
+                    confirmButton = { TextButton(onClick = {
+                        stopService(Intent(this@MainActivity, MarketMonitorService::class.java)); running = false
+                        prefs.edit().putFloat("bg_cash", 10000f).putString("bg_positions", "[]").putString("bg_history", "[]").putBoolean("bot_active", false).putInt("bg_closed_count", 0).remove("bg_last_scan").apply()
+                        positions = emptyList(); cash = 10000.0; showResetConfirm = false
+                    }) { Text("SIFIRLA", color = Red) } },
+                    dismissButton = { TextButton(onClick = { showResetConfirm = false }) { Text("VAZGEÇ") } }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DailyMoversCompact(
+    gainers: List<Coin>,
+    losers: List<Coin>,
+    onOpen: (String) -> Unit
+) {
+    Surface(color = Panel, shape = RoundedCornerShape(11.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("GÜNÜN HAREKETİ", color = Yellow, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 0.5.sp)
+                Text("24 SAAT • İLK 5", color = Muted, fontSize = 8.sp)
+            }
+            Spacer(Modifier.height(5.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text("▲ EN ÇOK YÜKSELEN", color = Green, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(3.dp))
+                    gainers.forEachIndexed { index, coin ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable { onOpen(coin.symbol) }.padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("${index + 1}. ${coin.symbol.removeSuffix("USDT")}", color = White, fontSize = 9.sp, maxLines = 1)
+                            Text("+${fmt.format(coin.change)}%", color = Green, fontSize = 9.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+                Box(Modifier.width(1.dp).height(88.dp).background(Color(0xFF333333)))
+                Column(Modifier.weight(1f)) {
+                    Text("▼ EN ÇOK DÜŞEN", color = Red, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(3.dp))
+                    losers.forEachIndexed { index, coin ->
+                        Row(
+                            Modifier.fillMaxWidth().clickable { onOpen(coin.symbol) }.padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("${index + 1}. ${coin.symbol.removeSuffix("USDT")}", color = White, fontSize = 9.sp, maxLines = 1)
+                            Text("${fmt.format(coin.change)}%", color = Red, fontSize = 9.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+            }
+            if (gainers.isEmpty() || losers.isEmpty()) {
+                Text("Piyasa verisi yüklenince günlük sıralama burada görünecek.", color = Muted, fontSize = 9.sp)
+            }
+        }
+    }
+}
+
+private fun exportPaperPrefs(prefs: android.content.SharedPreferences): String {
+    val root = org.json.JSONObject().put("format", "KriptoTradeProBackup").put("version", 1)
+    val values = org.json.JSONObject()
+    prefs.all.forEach { (key, value) ->
+        val type = when(value) { is Boolean -> "boolean"; is Int -> "int"; is Long -> "long"; is Float -> "float"; is String -> "string"; is Set<*> -> "stringSet"; else -> "string" }
+        val stored: Any = if (value is Set<*>) JSONArray(value.filterIsInstance<String>()) else value ?: ""
+        values.put(key, org.json.JSONObject().put("type", type).put("value", stored))
+    }
+    root.put("preferences", values)
+    return root.toString(2)
+}
+
+private fun importPaperPrefs(prefs: android.content.SharedPreferences, source: String) {
+    val root = org.json.JSONObject(source)
+    require(root.optString("format") == "KriptoTradeProBackup") { "Bu dosya Kripto Trade Pro yedeği değil." }
+    val values = root.getJSONObject("preferences")
+    val editor = prefs.edit().clear()
+    val keys = values.keys()
+    while (keys.hasNext()) {
+        val key = keys.next(); val item = values.getJSONObject(key)
+        when(item.optString("type")) {
+            "boolean" -> editor.putBoolean(key, item.optBoolean("value"))
+            "int" -> editor.putInt(key, item.optInt("value"))
+            "long" -> editor.putLong(key, item.optLong("value"))
+            "float" -> editor.putFloat(key, item.optDouble("value").toFloat())
+            "stringSet" -> { val arr = item.optJSONArray("value") ?: JSONArray(); editor.putStringSet(key, (0 until arr.length()).map { arr.getString(it) }.toSet()) }
+            else -> editor.putString(key, item.optString("value"))
+        }
+    }
+    check(editor.commit()) { "Yedek kaydedilemedi." }
+}
+
+private fun buyCoin(symbol: String, amount: Double, coins: List<Coin>, positions: List<Position>, cash: Double, prefs: android.content.SharedPreferences, update: (List<Position>, Double) -> Unit): String {
+    val c = coins.firstOrNull { it.symbol == symbol } ?: return "Coin fiyatı henüz alınamadı."
+    if (positions.size >= 12) return "En fazla 12 açık pozisyon olabilir."
+    if (positions.any { it.symbol == symbol }) return "Bu coinde zaten açık pozisyon var."
+    if (amount < 1.0) return "Minimum sanal alım 1 USDT."
+    if (amount > cash) return "Yetersiz bakiye. Kullanılabilir: ${fmt.format(cash)} USDT"
+    val next = positions + Position(symbol, c.price, amount / c.price, System.currentTimeMillis())
+    val nextCash = cash - amount
+    prefs.edit().putFloat("bg_cash", nextCash.toFloat()).putString("bg_positions", encodePositions(next)).apply()
+    update(next, nextCash)
+    return ""
+}
+
+private fun sellCoin(symbol: String, coins: List<Coin>, positions: List<Position>, cash: Double, prefs: android.content.SharedPreferences, update: (List<Position>, Double) -> Unit) {
+    val p = positions.firstOrNull { it.symbol == symbol } ?: return
+    val current = coins.firstOrNull { it.symbol == symbol }?.price ?: p.entry
+    val pnl = (current - p.entry) * p.qty
+    val nextCash = cash + current * p.qty
+    val nextPositions = positions.filterNot { it.symbol == symbol }
+    val history = JSONArray(prefs.getString("bg_history", "[]") ?: "[]")
+    history.put(org.json.JSONObject().put("symbol", symbol).put("pnl", pnl).put("percent", (current / p.entry - 1.0) * 100.0).put("closedAt", System.currentTimeMillis()))
+    prefs.edit().putFloat("bg_cash", nextCash.toFloat()).putString("bg_positions", encodePositions(nextPositions)).putString("bg_history", history.toString()).putInt("bg_closed_count", history.length()).apply()
+    update(nextPositions, nextCash)
+}
+
+@Composable private fun Metric(label: String, value: String, color: Color, modifier: Modifier = Modifier) {
+    Surface(modifier, color = Panel, shape = RoundedCornerShape(12.dp)) { Column(Modifier.padding(12.dp)) { Text(label, color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Bold); Text(value, color = color, fontSize = 19.sp, fontWeight = FontWeight.Bold) } }
+}
+
+@Composable private fun PositionCard(p: Position, current: Double, onOpen: () -> Unit, onSell: () -> Unit, modifier: Modifier = Modifier) {
+    val pnl = (current - p.entry) * p.qty; val pct = (current / p.entry - 1.0) * 100.0
+    Surface(modifier = modifier.clickable(onClick = onOpen), color = Panel, shape = RoundedCornerShape(9.dp)) {
+        Column(Modifier.padding(7.dp), horizontalAlignment = Alignment.Start) {
+            Text(p.symbol.removeSuffix("USDT"), color = White, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
+            Text("$${fmt.format(current)}", color = White, fontSize = 9.sp, maxLines = 1)
+            Text("${if (pnl >= 0) "+" else ""}$${fmt.format(pnl)}", color = if (pnl >= 0) Green else Red, fontWeight = FontWeight.Bold, fontSize = 9.sp, maxLines = 1)
+            Text("${if (pct >= 0) "+" else ""}${"%.2f".format(pct)}%", color = if (pct >= 0) Green else Red, fontSize = 8.sp)
+            TextButton(onClick = onSell, contentPadding = PaddingValues(0.dp), modifier = Modifier.height(26.dp)) { Text("SAT", color = Yellow, fontSize = 9.sp, fontWeight = FontWeight.Bold) }
+        }
+    }
+}
+
+@Composable private fun CoinRow(c: Coin, owned: Boolean, onOpen: () -> Unit, onBuy: () -> Unit, onSell: () -> Unit) {
+    Surface(color = Panel, shape = RoundedCornerShape(10.dp)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).clickable(onClick = onOpen)) {
+                Text(c.symbol, color = White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text("Hacim $${fmt.format(c.volume)} • Puan ${c.score}/100", color = Muted, fontSize = 9.sp)
+            }
+            Column(horizontalAlignment = Alignment.End, modifier = Modifier.clickable(onClick = onOpen)) {
+                Text("$${fmt.format(c.price)}", color = White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                Text("${if (c.change >= 0) "+" else ""}${"%.2f".format(c.change)}%", color = if (c.change >= 0) Green else Red, fontSize = 11.sp)
+            }
+            Spacer(Modifier.width(5.dp))
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                TextButton(onClick = onBuy, contentPadding = PaddingValues(horizontal = 4.dp), modifier = Modifier.height(30.dp)) { Text("AL", color = Green, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                TextButton(onClick = { if (owned) onSell() else onOpen() }, contentPadding = PaddingValues(horizontal = 4.dp), modifier = Modifier.height(26.dp)) { Text("SAT", color = if (owned) Red else Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold) }
+            }
+        }
+    }
+}
+
+private fun secureParibuPrefs(context: android.content.Context): android.content.SharedPreferences {
+    val masterKey = androidx.security.crypto.MasterKey.Builder(context)
+        .setKeyScheme(androidx.security.crypto.MasterKey.KeyScheme.AES256_GCM).build()
+    return androidx.security.crypto.EncryptedSharedPreferences.create(
+        context, "paribu_secure_credentials", masterKey,
+        androidx.security.crypto.EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        androidx.security.crypto.EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    )
+}
+
+@Composable
+private fun ParibuTradeCenterScreen(onBack: () -> Unit, onRefresh: suspend () -> ParibuDashboardData) {
+    var data by remember { mutableStateOf<ParibuDashboardData?>(null) }
+    var selected by remember { mutableStateOf("AÇIK EMİRLER") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    var lastRefresh by remember { mutableStateOf(0L) }
+    val scope = rememberCoroutineScope()
+    suspend fun load() {
+        busy = true; error = ""
+        try { data = onRefresh(); lastRefresh = System.currentTimeMillis() }
+        catch (e: Exception) { error = e.message ?: "Paribu verileri alınamadı." }
+        finally { busy = false }
+    }
+    LaunchedEffect(Unit) { load() }
+    Column(Modifier.fillMaxSize().background(Black).padding(horizontal = 14.dp, vertical = 10.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack, contentPadding = PaddingValues(horizontal = 2.dp)) { Text("← ANA SAYFA", color = Yellow) }
+            Text("PARİBU İŞLEM MERKEZİ", color = Yellow, fontWeight = FontWeight.Black, fontSize = 16.sp)
+            TextButton(onClick = { scope.launch { load() } }, enabled = !busy, contentPadding = PaddingValues(horizontal = 2.dp)) { Text(if (busy) "…" else "↻", color = Green, fontSize = 20.sp) }
+        }
+        Text("CANLI HESAP VERİSİ • SALT OKUNUR TAKİP", color = Muted, fontSize = 9.sp, letterSpacing = 1.sp)
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            DashboardMetric("VARLIK", "${data?.assets?.size ?: "—"}", Green, Modifier.weight(1f))
+            DashboardMetric("AÇIK EMİR", "${data?.openOrders?.size ?: "—"}", Yellow, Modifier.weight(1f))
+            DashboardMetric("İŞLEM KAYDI", "${data?.trades?.size ?: "—"}", White, Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth().background(Panel, RoundedCornerShape(10.dp)).padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            listOf("AÇIK EMİRLER", "ALIM-SATIM", "VARLIKLAR").forEach { tab ->
+                val active = selected == tab
+                Surface(color = if (active) Yellow else Color.Transparent, shape = RoundedCornerShape(8.dp), modifier = Modifier.weight(1f).clickable { selected = tab }) {
+                    Text(tab, color = if (active) Black else Muted, fontWeight = FontWeight.Bold, fontSize = 9.sp, modifier = Modifier.padding(vertical = 11.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        if (error.isNotBlank()) {
+            Surface(color = Color(0xFF351B1B), shape = RoundedCornerShape(10.dp)) { Text(error, color = Red, fontSize = 11.sp, modifier = Modifier.padding(12.dp)) }
+            Spacer(Modifier.height(8.dp))
+        }
+        Text(if (busy) "PARİBU HESABI GÜNCELLENİYOR…" else if (lastRefresh > 0) "SON SENKRON: ${java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss", java.util.Locale("tr","TR")).format(java.util.Date(lastRefresh))}" else "API BAĞLANTISI BEKLENİYOR", color = Muted, fontSize = 9.sp)
+        Spacer(Modifier.height(8.dp))
+        when (selected) {
+            "AÇIK EMİRLER" -> {
+                Text("BEKLEYEN ALIŞ / SATIŞ EMİRLERİ", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                if (data?.openOrders.isNullOrEmpty()) EmptyTradeState(if (busy) "Emirler yükleniyor…" else "Açık emir bulunamadı veya API yanıtı boş.")
+                else LazyColumn(verticalArrangement = Arrangement.spacedBy(7.dp)) { items(data!!.openOrders) { TradeActivityCard(it, true) } }
+            }
+            "ALIM-SATIM" -> {
+                Text("PARİBU GERÇEKLEŞEN İŞLEMLERİ", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                if (data?.trades.isNullOrEmpty()) EmptyTradeState(if (busy) "İşlem geçmişi yükleniyor…" else "İşlem kaydı bulunamadı veya API yanıtı boş.")
+                else LazyColumn(verticalArrangement = Arrangement.spacedBy(7.dp)) { items(data!!.trades) { TradeActivityCard(it, false) } }
+            }
+            else -> {
+                Text("PARİBU HESAP BAKİYELERİ", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                if (data?.assets.isNullOrEmpty()) EmptyTradeState(if (busy) "Bakiyeler yükleniyor…" else "Varlık bakiyesi bulunamadı.")
+                else LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) { items(data!!.assets) { asset ->
+                    Surface(color = Panel, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column { Text(asset.symbol, color = White, fontWeight = FontWeight.Bold, fontSize = 14.sp); Text("Kullanılabilir ${asset.available}  •  Kilitli ${asset.locked}", color = Muted, fontSize = 9.sp) }
+                            Column(horizontalAlignment = Alignment.End) { Text(asset.total, color = Green, fontWeight = FontWeight.Bold, fontSize = 13.sp); Text("Toplam miktar", color = Muted, fontSize = 8.sp) }
+                        }
+                    }
+                } }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("Not: Bu ekran Paribu hesabından gelen gerçek verileri gösterir. Botun sanal işlemleri ayrı sanal portföyde kalır. Bu ekranda emir gönderme veya iptal etme yapılmaz.", color = Muted, fontSize = 9.sp)
+    }
+}
+
+@Composable private fun DashboardMetric(label: String, value: String, color: Color, modifier: Modifier = Modifier) {
+    Surface(color = Panel, shape = RoundedCornerShape(10.dp), modifier = modifier) { Column(Modifier.padding(10.dp)) { Text(label, color = Muted, fontSize = 8.sp, fontWeight = FontWeight.Bold); Spacer(Modifier.height(5.dp)); Text(value, color = color, fontWeight = FontWeight.Black, fontSize = 19.sp) } }
+}
+
+@Composable private fun EmptyTradeState(message: String) {
+    Surface(color = Panel, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) { Text(message, color = Muted, fontSize = 11.sp, modifier = Modifier.padding(16.dp)) }
+}
+
+@Composable private fun TradeActivityCard(row: ParibuApi.ActivityRow, openOrder: Boolean) {
+    val side = row.side.uppercase()
+    val buy = side.contains("BUY") || side.contains("AL")
+    Surface(color = Panel, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(11.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(color = if (buy) Color(0xFF15382D) else Color(0xFF3A2020), shape = RoundedCornerShape(6.dp)) { Text(if (buy) "ALIŞ" else if (side.contains("SELL") || side.contains("SAT")) "SATIŞ" else side.ifBlank { "İŞLEM" }, color = if (buy) Green else Red, fontWeight = FontWeight.Bold, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) }
+                    Spacer(Modifier.width(8.dp)); Text(row.market.ifBlank { "PARİBU" }, color = White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
+                Text(row.status.ifBlank { if (openOrder) "BEKLİYOR" else "GERÇEKLEŞTİ" }, color = if (openOrder) Yellow else Green, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                MiniTradeValue("MİKTAR", row.amount)
+                MiniTradeValue("FİYAT", row.price)
+                MiniTradeValue("TOPLAM", row.total)
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("${row.time}  •  Emir/işlem: ${row.id}", color = Muted, fontSize = 8.sp)
+        }
+    }
+}
+
+@Composable private fun MiniTradeValue(label: String, value: String) { Column { Text(label, color = Muted, fontSize = 8.sp); Text(value, color = White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold) } }
+
+@Composable
+private fun SettingsScreen(
+    prefs: android.content.SharedPreferences,
+    onBack: () -> Unit,
+    onReset: () -> Unit,
+    onStopBot: () -> Unit,
+    onBackup: () -> Unit,
+    onRestore: () -> Unit,
+    onUpdate: () -> Unit
+) {
+    var paribuKey by remember { mutableStateOf("") }
+    var paribuSecret by remember { mutableStateOf("") }
+    var showSecret by remember { mutableStateOf(false) }
+    var credentialsSaved by remember { mutableStateOf(false) }
+    var section by remember { mutableStateOf("Paribu bağlantısı") }
+    var connectionBusy by remember { mutableStateOf(false) }
+    var connectionMessage by remember { mutableStateOf("") }
+    var connectionOk by remember { mutableStateOf(false) }
+    var syncedAssets by remember { mutableStateOf<List<ParibuApi.AssetBalance>>(emptyList()) }
+    var lastBalanceSync by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    fun securePrefs(): android.content.SharedPreferences {
+        val masterKey = androidx.security.crypto.MasterKey.Builder(context)
+            .setKeyScheme(androidx.security.crypto.MasterKey.KeyScheme.AES256_GCM).build()
+        return androidx.security.crypto.EncryptedSharedPreferences.create(
+            context, "paribu_secure_credentials", masterKey,
+            androidx.security.crypto.EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            androidx.security.crypto.EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
+
+    Column(Modifier.fillMaxSize().background(Black).padding(16.dp).verticalScroll(rememberScrollState())) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+            TextButton(onClick = onBack) { Text("← ANA SAYFA", color = Yellow) }
+            Text("AYAR MERKEZİ", color = Yellow, fontWeight = FontWeight.Black, fontSize = 19.sp)
+        }
+        Text("HESAP • GÜVENLİK • UYGULAMA YÖNETİMİ", color = Muted, fontSize = 9.sp, letterSpacing = 1.sp)
+        Spacer(Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(7.dp), modifier = Modifier.fillMaxWidth()) {
+            listOf("Paribu bağlantısı", "Genel", "Yedekleme", "Güncelleme").forEach { item ->
+                val selected = section == item
+                Surface(
+                    color = if (selected) Yellow else Panel,
+                    shape = RoundedCornerShape(9.dp),
+                    modifier = Modifier.weight(1f).clickable { section = item }
+                ) {
+                    Text(item, color = if (selected) Black else White, fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 11.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        when (section) {
+            "Paribu bağlantısı" -> {
+                Surface(color = Panel, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("PARİBU HESAP SENKRONİZASYONU", color = Yellow, fontWeight = FontWeight.Black, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            Text("API", color = Green, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        }
+                        Spacer(Modifier.height(7.dp))
+                        Text("Paribu API anahtarlarını girerek hesap bakiyeni ve varlıklarını uygulamada görüntülemeye hazırlan.", color = Muted, fontSize = 11.sp)
+                        Spacer(Modifier.height(12.dp))
+                        Text("API KEY", color = White, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                        OutlinedTextField(value = paribuKey, onValueChange = { paribuKey = it }, modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Paribu API Key") }, singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Yellow, unfocusedBorderColor = Color.DarkGray, focusedTextColor = White, unfocusedTextColor = White))
+                        Spacer(Modifier.height(9.dp))
+                        Text("SECRET KEY", color = White, fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                        OutlinedTextField(value = paribuSecret, onValueChange = { paribuSecret = it }, modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("Paribu Secret Key") }, singleLine = true, visualTransformation =
+                                if (showSecret) androidx.compose.ui.text.input.VisualTransformation.None else androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                            trailingIcon = { TextButton(onClick = { showSecret = !showSecret }) { Text(if (showSecret) "GİZLE" else "GÖSTER", color = Yellow, fontSize = 9.sp) } },
+                            colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Yellow, unfocusedBorderColor = Color.DarkGray, focusedTextColor = White, unfocusedTextColor = White))
+                        Spacer(Modifier.height(10.dp))
+                        Button(onClick = {
+                            try {
+                                require(paribuKey.isNotBlank() && paribuSecret.isNotBlank()) { "API Key ve Secret alanlarını doldur." }
+                                securePrefs().edit().putString("api_key", paribuKey.trim()).putString("api_secret", paribuSecret.trim()).apply()
+                                credentialsSaved = true
+                                connectionMessage = "API bilgileri şifreli kaydedildi. Bağlantıyı ayrıca test et."
+                                connectionOk = false
+                            } catch (e: Exception) { credentialsSaved = false; connectionMessage = e.message ?: "Kayıt başarısız"; connectionOk = false }
+                        }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Yellow, contentColor = Black)) {
+                            Text("API BİLGİLERİNİ ŞİFRELİ KAYDET", fontWeight = FontWeight.Bold)
+                        }
+                        if (credentialsSaved) Text("API bilgileri Android Keystore destekli şifreli alana kaydedildi.", color = Green, fontSize = 10.sp)
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    connectionBusy = true
+                                    connectionMessage = "Paribu hesabı doğrulanıyor…"
+                                    connectionOk = false
+                                    try {
+                                        val stored = securePrefs()
+                                        val key = paribuKey.trim().ifBlank { stored.getString("api_key", "").orEmpty() }
+                                        val secret = paribuSecret.trim().ifBlank { stored.getString("api_secret", "").orEmpty() }
+                                        val result = withContext(Dispatchers.IO) { ParibuApi.testConnection(key, secret) }
+                                        connectionMessage = "Bağlantı başarılı • ${result.summary} HTTP ${result.httpCode}"
+                                        connectionOk = true
+                                    } catch (e: Exception) {
+                                        connectionMessage = e.message ?: "Bağlantı kurulamadı. API izinlerini ve anahtar bilgilerini kontrol et."
+                                        connectionOk = false
+                                    } finally { connectionBusy = false }
+                                }
+                            },
+                            enabled = !connectionBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Yellow)
+                        ) { Text(if (connectionBusy) "BAĞLANTI TEST EDİLİYOR…" else "PARİBU BAĞLANTISINI TEST ET") }
+                        if (connectionMessage.isNotBlank()) Text(connectionMessage, color = if (connectionOk) Green else Red, fontSize = 10.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    connectionBusy = true
+                                    connectionMessage = "Paribu bakiyeleri alınıyor…"
+                                    connectionOk = false
+                                    try {
+                                        val stored = securePrefs()
+                                        val key = paribuKey.trim().ifBlank { stored.getString("api_key", "").orEmpty() }
+                                        val secret = paribuSecret.trim().ifBlank { stored.getString("api_secret", "").orEmpty() }
+                                        val result = withContext(Dispatchers.IO) { ParibuApi.testConnection(key, secret) }
+                                        syncedAssets = result.assets
+                                        lastBalanceSync = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm:ss", java.util.Locale("tr", "TR")).format(java.util.Date())
+                                        connectionMessage = "Hesap senkronizasyonu tamamlandı • ${result.summary}"
+                                        connectionOk = true
+                                    } catch (e: Exception) {
+                                        connectionMessage = e.message ?: "Bakiye senkronizasyonu başarısız."
+                                        connectionOk = false
+                                    } finally { connectionBusy = false }
+                                }
+                            },
+                            enabled = !connectionBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Black)
+                        ) { Text(if (connectionBusy) "SENKRONİZE EDİLİYOR…" else "PARİBU BAKİYELERİNİ SENKRONİZE ET", fontWeight = FontWeight.Bold) }
+                        if (syncedAssets.isNotEmpty()) {
+                            Spacer(Modifier.height(10.dp))
+                            Text("PARİBU VARLIKLARI", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                            Text("Son güncelleme: $lastBalanceSync", color = Muted, fontSize = 9.sp)
+                            syncedAssets.forEach { asset ->
+                                Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                    Text(asset.symbol, color = White, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text("Toplam: ${asset.total}", color = Green, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("Kullanılabilir: ${asset.available}  •  Kilitli: ${asset.locked}", color = Muted, fontSize = 9.sp)
+                                    }
+                                }
+                                Divider(color = Color.DarkGray)
+                            }
+                        } else if (lastBalanceSync.isNotBlank()) {
+                            Text("Paribu yanıtı alındı ancak bakiye alanları otomatik eşleştirilemedi. Yanıt biçimi için teknik eşleştirme gerekiyor.", color = Yellow, fontSize = 10.sp)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text("Güvenlik: Okuma ve emir oluşturma/iptal izinleri yeterlidir. Para çekme, depozit adresi oluşturma ve transfer beyanı izinlerini kapalı tut. Secret anahtarını sohbetten kimseyle paylaşma.", color = Yellow, fontSize = 10.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Text("Bu sürüm yalnızca HMAC bağlantısını ve bakiye uç noktasına erişimi test eder. Gerçek emir gönderimi ve otomatik alım-satım henüz etkin değildir.", color = Muted, fontSize = 10.sp)
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Text("API anahtarı: Okuma + Trade (emir oluşturma/iptal). Para çekme ve transfer izinleri kapalı olmalı.", color = Muted, fontSize = 10.sp)
+            }
+            "Genel" -> {
+                settingsCard("UYGULAMA PROFİLİ", "Kripto Trade Pro • 2.8.0 Paribu hesap senkronizasyonu", "Sanal başlangıç bakiyesi: 10.000 USDT\nMaksimum açık sanal pozisyon: 12\nPiyasa yenileme aralığı: 30 saniye\nCanlı hesap: Bakiye senkronizasyonu\nGerçek emir: Güvenlik doğrulaması bekliyor")
+                Spacer(Modifier.height(10.dp))
+                settingsCard("BOT VE PİYASA", "Arka plan botu ve piyasa izleme", "Botu durdurmak, mevcut sanal portföyünü silmez.")
+                OutlinedButton(onClick = onStopBot, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.outlinedButtonColors(contentColor = Yellow)) { Text("ARKA PLAN BOTUNU DURDUR") }
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(onClick = onReset, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.outlinedButtonColors(contentColor = Red)) { Text("SANAL PORTFÖYÜ SIFIRLA") }
+            }
+            "Yedekleme" -> {
+                settingsCard("VERİ GÜVENLİĞİ", "Yedek oluştur ve geri yükle", "Sanal bakiye, açık pozisyonlar, işlem geçmişi ve uygulama ayarlarını JSON dosyası olarak sakla.")
+                Button(onClick = onBackup, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Black)) { Text("YEDEK OLUŞTUR", fontWeight = FontWeight.Bold) }
+                OutlinedButton(onClick = onRestore, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.outlinedButtonColors(contentColor = Yellow)) { Text("YEDEKTEN GERİ YÜKLE") }
+                Spacer(Modifier.height(8.dp))
+                Text("Not: API Secret bilgileri güvenlik nedeniyle JSON yedeğine dahil edilmez.", color = Yellow, fontSize = 10.sp)
+            }
+            else -> {
+                settingsCard("UYGULAMA GÜNCELLEME", "APK dosyasından güncelle", "İndirdiğin Kripto Trade Pro APK dosyasını seç. Android kurulum ekranı açılır; güncelleme için mevcut uygulamanın imzası aynı olmalıdır.")
+                OutlinedButton(onClick = onUpdate, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.outlinedButtonColors(contentColor = Yellow)) { Text("GÜNCELLEME APK'SINI SEÇ VE KUR") }
+            }
+        }
+        Spacer(Modifier.height(20.dp))
+        Text("KRİPTO TRADE PRO  •  GÜVENLİK ÖNCELİKLİ", color = Muted, fontSize = 9.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
+    }
+}
+
+@Composable
+private fun settingsCard(title: String, subtitle: String, detail: String) {
+    Surface(color = Panel, shape = RoundedCornerShape(13.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp)) {
+            Text(title, color = Yellow, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+            Spacer(Modifier.height(5.dp))
+            Text(subtitle, color = White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Spacer(Modifier.height(5.dp))
+            Text(detail, color = Muted, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable private fun CoinDetailScreen(symbol: String, coin: Coin?, owned: Position?, onBack: () -> Unit, onBuy: () -> Unit, onSell: () -> Unit) {
+    var interval by remember { mutableStateOf("1h") }
+    var candles by remember(symbol, interval) { mutableStateOf<List<Candle>>(emptyList()) }
+    var chartError by remember(symbol, interval) { mutableStateOf("") }
+    var loading by remember(symbol, interval) { mutableStateOf(true) }
+    var selectedIndicators by remember(symbol) { mutableStateOf(setOf("EMA 20", "Bollinger")) }
+    LaunchedEffect(symbol, interval) {
+        loading = true; chartError = ""
+        try { candles = withContext(Dispatchers.IO) { fetchKlines(symbol, interval) } }
+        catch (e: Exception) { chartError = "Grafik verisi alınamadı: ${e.message ?: "bağlantı hatası"}" }
+        finally { loading = false }
+    }
+    val last = candles.lastOrNull()
+    val sma20 = candles.takeLast(20).map { it.close }.takeIf { it.isNotEmpty() }?.average() ?: 0.0
+    val rsi = calculateRsi(candles.map { it.close })
+    Column(Modifier.fillMaxSize().background(Black).padding(14.dp).verticalScroll(rememberScrollState())) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            TextButton(onClick = onBack) { Text("← COİN LİSTESİ", color = Yellow) }
+            Text("PİYASA ANALİZİ", color = Muted, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        }
+        Text(symbol, color = Yellow, fontSize = 23.sp, fontWeight = FontWeight.Black)
+        Text("$${fmt.format(coin?.price ?: last?.close ?: 0.0)}", color = White, fontSize = 25.sp, fontWeight = FontWeight.Bold)
+        Text("24s değişim: ${coin?.change?.let { "${if (it >= 0) "+" else ""}${"%.2f".format(it)}%" } ?: "—"}   •   Hacim: $${fmt.format(coin?.volume ?: 0.0)}", color = Muted, fontSize = 10.sp)
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("15m", "1h", "4h", "1d", "1w").forEach { tf ->
+                val selected = interval == tf
+                Surface(modifier = Modifier.weight(1f).clickable { interval = tf }, color = if (selected) Yellow else Panel, shape = RoundedCornerShape(7.dp)) { Text(tf, color = if (selected) Black else White, modifier = Modifier.padding(vertical = 9.dp).fillMaxWidth(), textAlign = androidx.compose.ui.text.style.TextAlign.Center, fontWeight = FontWeight.Bold, fontSize = 11.sp) }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("FİYAT GRAFİĞİ • MUM + HACİM", color = White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        Surface(color = Panel, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().height(260.dp)) {
+            when { loading -> Box(contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Yellow) }; candles.isNotEmpty() -> CandleChart(candles, selectedIndicators); else -> Box(contentAlignment = Alignment.Center) { Text(chartError.ifBlank { "Grafik verisi bulunamadı" }, color = Muted, fontSize = 11.sp) } }
+        }
+        Text("Grafiği iki parmakla büyütüp küçült; tek parmakla sağa-sola kaydır.", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp, bottom = 7.dp))
+        Text("GRAFİK GÖSTERGELERİ • SEÇİLENLER GRAFİĞE EKLENİR", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+        val indicatorOptions = listOf("EMA 9", "EMA 20", "EMA 50", "EMA 200", "SMA 20", "SMA 50", "Bollinger", "VWAP")
+        Column {
+            indicatorOptions.chunked(3).forEach { rowOptions ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    rowOptions.forEach { option ->
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            Checkbox(checked = option in selectedIndicators, onCheckedChange = { checked ->
+                                selectedIndicators = if (checked) selectedIndicators + option else selectedIndicators - option
+                            }, colors = CheckboxDefaults.colors(checkedColor = Yellow, uncheckedColor = Muted))
+                            Text(option, color = White, fontSize = 10.sp)
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text("TEKNİK GÖSTERGELER", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Metric("SMA 20", if (sma20 > 0) "$${fmt.format(sma20)}" else "—", White, Modifier.weight(1f))
+            Metric("RSI 14", if (rsi >= 0) "${"%.1f".format(rsi)}" else "—", if (rsi in 0.0..30.0) Green else if (rsi >= 70.0) Red else White, Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("SON MUM VERİLERİ", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            OhlcValue("AÇILIŞ", last?.open, Modifier.weight(1f), White)
+            OhlcValue("YÜKSEK", last?.high, Modifier.weight(1f), Green)
+            OhlcValue("DÜŞÜK", last?.low, Modifier.weight(1f), Red)
+            OhlcValue("KAPANIŞ", last?.close, Modifier.weight(1f), Yellow)
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = onBuy, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = Green, contentColor = Black)) { Text("SANAL AL", fontWeight = FontWeight.Bold) }
+            Button(onClick = onSell, modifier = Modifier.weight(1f), enabled = owned != null, colors = ButtonDefaults.buttonColors(containerColor = Red, contentColor = Black, disabledContainerColor = Panel)) { Text(if (owned != null) "SANAL SAT" else "POZİSYON YOK", fontWeight = FontWeight.Bold) }
+        }
+        Text("Gösterge değerleri Binance mum verilerinden hesaplanır; yatırım tavsiyesi değildir.", color = Muted, fontSize = 9.sp, modifier = Modifier.padding(top = 6.dp))
+    }
+}
+
+@Composable private fun OpportunityScreen(onBack: () -> Unit, onOpenCoin: (String) -> Unit) {
+    val periods = listOf("Günlük", "Haftalık", "Aylık", "6 Aylık", "1 Yıllık")
+    var period by remember { mutableStateOf("Günlük") }
+    var style by remember { mutableStateOf("Tümü") }
+    var results by remember { mutableStateOf<List<Opportunity>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    LaunchedEffect(period) {
+        loading = true; error = ""
+        try { results = withContext(Dispatchers.IO) { fetchOpportunities(period) } }
+        catch (e: Exception) { error = "Fırsat taraması yapılamadı: ${e.message ?: "veri alınamadı"}"; results = emptyList() }
+        finally { loading = false }
+    }
+    val filtered = results.filter { item -> when (style) {
+        "Kısa vadeli" -> item.risk != "Yüksek" && item.rsi in 35.0..72.0
+        "Uzun vadeli" -> item.score >= 45 && item.periodChange > -25.0
+        else -> true
+    } }
+    Column(Modifier.fillMaxSize().background(Black).padding(14.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← ANA SAYFA", color = Yellow) }
+            Text("FIRSAT MERKEZİ", color = Yellow, fontWeight = FontWeight.Black, fontSize = 17.sp)
+        }
+        Text("Hacmi yüksek 18 Binance USDT paritesi taranır • Otomatik alım yapmaz", color = Muted, fontSize = 10.sp)
+        Spacer(Modifier.height(10.dp))
+        Text("ZAMAN ARALIĞI", color = White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            periods.chunked(3).forEach { row -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                row.forEach { p -> Surface(Modifier.weight(1f).clickable { period = p }, color = if (period == p) Yellow else Panel, shape = RoundedCornerShape(8.dp)) {
+                    Text(p, color = if (period == p) Black else White, modifier = Modifier.padding(vertical = 10.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                } }
+                repeat(3-row.size) { Spacer(Modifier.weight(1f)) }
+            } }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text("YATIRIM SÜRESİ", color = White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("Tümü", "Kısa vadeli", "Uzun vadeli").forEach { v ->
+                Surface(Modifier.weight(1f).clickable { style = v }, color = if (style == v) Color(0xFF3B3420) else Panel, shape = RoundedCornerShape(8.dp)) {
+                    Text(v, color = if (style == v) Yellow else White, modifier = Modifier.padding(vertical = 9.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Text("ARAŞTIRMA SONUÇLARI", color = Yellow, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        Text("Puan; seçilen dönem getirisi, trend, RSI ve işlem hacminden hesaplanır. Garanti getiri veya kesin al sinyali değildir.", color = Muted, fontSize = 9.sp)
+        when {
+            loading -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Yellow); Text("Coinler taranıyor…", color = Muted, modifier = Modifier.padding(top = 58.dp), fontSize = 11.sp) }
+            error.isNotBlank() -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { Text(error, color = Red, fontSize = 11.sp) }
+            filtered.isEmpty() -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) { Text("Bu dönem için yeterli piyasa verisi bulunamadı.", color = Muted, fontSize = 11.sp) }
+            else -> LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
+                items(filtered) { item ->
+                    Surface(color = Panel, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().clickable { onOpenCoin(item.coin.symbol) }) {
+                        Column(Modifier.padding(11.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(item.coin.symbol, color = White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text("${period} değişimi: ${if (item.periodChange >= 0) "+" else ""}${"%.2f".format(item.periodChange)}%", color = if (item.periodChange >= 0) Green else Red, fontSize = 10.sp)
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text("${item.score}/100", color = Yellow, fontWeight = FontWeight.Black, fontSize = 17.sp)
+                                    Text("${item.risk} risk", color = when(item.risk) { "Düşük" -> Green; "Yüksek" -> Red; else -> Yellow }, fontSize = 9.sp)
+                                }
+                            }
+                            Spacer(Modifier.height(5.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Fiyat: $${fmt.format(item.coin.price)}", color = White, fontSize = 10.sp)
+                                Text("RSI: ${if (item.rsi >= 0) "%.1f".format(item.rsi) else "—"}", color = Muted, fontSize = 10.sp)
+                                Text("24s: ${"%.2f".format(item.coin.change)}%", color = if (item.coin.change >= 0) Green else Red, fontSize = 10.sp)
+                            }
+                            Text("Detaylı grafiği açmak için dokun →", color = Yellow, fontSize = 9.sp, modifier = Modifier.padding(top = 5.dp))
+                        }
+                    }
+                }
+            }
+        }
+        Text("Bu ekran yalnızca araştırma desteğidir. Kripto varlıklar yüksek risklidir; yatırım tavsiyesi değildir.", color = Muted, fontSize = 9.sp)
+    }
+}
+
+private suspend fun fetchOpportunities(period: String): List<Opportunity> = coroutineScope {
+    val all = fetchCoins().sortedByDescending { it.volume }.take(18)
+    val (periodInterval, periodLimit) = when(period) {
+        "Günlük" -> "1d" to 2
+        "Haftalık" -> "1w" to 2
+        "Aylık" -> "1M" to 2
+        "6 Aylık" -> "1M" to 7
+        else -> "1M" to 13
+    }
+    all.map { coin -> async(Dispatchers.IO) {
+            try {
+                val periodCandles = fetchKlines(coin.symbol, periodInterval, periodLimit)
+                val dailyCandles = if (periodInterval == "1d" && periodLimit >= 15) periodCandles else fetchKlines(coin.symbol, "1d", 20)
+                if (periodCandles.size < 2) return@async null
+                val first = periodCandles.first().close
+                val last = periodCandles.last().close
+                val change = if (first > 0) (last / first - 1.0) * 100.0 else 0.0
+                val rsi = calculateRsi(dailyCandles.map { it.close })
+                val closes = dailyCandles.map { it.close }
+                val avg = closes.takeLast(20).average()
+                val trendPoints = if ((dailyCandles.lastOrNull()?.close ?: last) >= avg) 20 else 5
+                val momentumPoints = ((change + 10.0) / 35.0 * 35.0).toInt().coerceIn(0, 35)
+                val rsiPoints = when { rsi in 45.0..65.0 -> 25; rsi in 35.0..70.0 -> 17; rsi in 0.0..80.0 -> 8; else -> 5 }
+                val volumePoints = (kotlin.math.ln(coin.volume.coerceAtLeast(1.0)) / kotlin.math.ln(1_000_000_000.0) * 20.0).toInt().coerceIn(0, 20)
+                val score = (momentumPoints + trendPoints + rsiPoints + volumePoints).coerceIn(0, 100)
+                val risk = if (kotlin.math.abs(coin.change) >= 10 || rsi >= 75 || rsi in 0.0..25.0) "Yüksek" else if (kotlin.math.abs(coin.change) >= 5 || rsi >= 68 || rsi in 0.0..35.0) "Orta" else "Düşük"
+                Opportunity(coin, change, rsi, score, risk)
+            } catch (_: Exception) { null }
+    } }.awaitAll().filterNotNull().sortedByDescending { it.score }
+}
+
+@Composable private fun MacroTile(label: String, value: String, change: Double?, modifier: Modifier = Modifier) {
+    Surface(modifier, color = Panel, shape = RoundedCornerShape(10.dp)) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(label, color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(value, color = White, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                if (change != null) {
+                    Spacer(Modifier.width(5.dp))
+                    Text(if (change >= 0) "▲" else "▼", color = if (change >= 0) Green else Red, fontSize = 11.sp)
+                    Text("${"%.2f".format(change)}%", color = if (change >= 0) Green else Red, fontSize = 9.sp)
+                }
+            }
+        }
+    }
+}
+
+private fun formatCompact(value: Double): String = when {
+    value >= 1_000_000_000 -> "${"%.2f".format(value / 1_000_000_000)} Mr"
+    value >= 1_000_000 -> "${"%.2f".format(value / 1_000_000)} Mn"
+    value >= 1_000 -> "${"%.1f".format(value / 1_000)} B"
+    else -> fmt.format(value)
+}
+
+private fun fetchMacroData(): MacroData {
+    var usdTry: Double? = null
+    var eurTry: Double? = null
+    var goldGram: Double? = null
+    var goldChange: Double? = null
+    var bistVolume: Double? = null
+    var bistChange: Double? = null
+    try {
+        val fx = URL("https://api.frankfurter.dev/v1/latest?base=USD&symbols=TRY").readText()
+        usdTry = org.json.JSONObject(fx).getJSONObject("rates").optDouble("TRY").takeIf { it > 0 }
+        val eur = URL("https://api.frankfurter.dev/v1/latest?base=EUR&symbols=TRY").readText()
+        eurTry = org.json.JSONObject(eur).getJSONObject("rates").optDouble("TRY").takeIf { it > 0 }
+    } catch (_: Exception) {}
+    try {
+        val gold = yahooQuote("GC=F")
+        val ounceUsd = gold.first
+        if (usdTry != null && ounceUsd != null) goldGram = ounceUsd * usdTry!! / 31.1034768
+        goldChange = gold.second
+    } catch (_: Exception) {}
+    try {
+        val bist = yahooQuote("%5EXU100")
+        bistChange = bist.second
+        bistVolume = bist.third
+    } catch (_: Exception) {}
+    return MacroData(usdTry, eurTry, goldGram, goldChange, bistVolume, bistChange)
+}
+
+private fun yahooQuote(symbol: String): Triple<Double?, Double?, Double?> {
+    val conn = (URL("https://query1.finance.yahoo.com/v8/finance/chart/$symbol?range=5d&interval=1d").openConnection() as java.net.HttpURLConnection).apply {
+        connectTimeout = 10000; readTimeout = 10000; setRequestProperty("User-Agent", "Mozilla/5.0")
+    }
+    val root = org.json.JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+    conn.disconnect()
+    val result = root.getJSONObject("chart").getJSONArray("result").getJSONObject(0)
+    val meta = result.getJSONObject("meta")
+    val price = meta.optDouble("regularMarketPrice").takeIf { it > 0 }
+    val previous = meta.optDouble("chartPreviousClose").takeIf { it > 0 } ?: meta.optDouble("previousClose").takeIf { it > 0 }
+    val change = if (price != null && previous != null) (price / previous - 1.0) * 100.0 else null
+    val quote = result.getJSONObject("indicators").getJSONArray("quote").optJSONObject(0)
+    val volumes = quote?.optJSONArray("volume")
+    val volume = volumes?.let { if (it.length() > 0 && !it.isNull(it.length() - 1)) it.optDouble(it.length() - 1) else null }
+    return Triple(price, change, volume)
+}
+
+@Composable private fun OhlcValue(label: String, value: Double?, modifier: Modifier, valueColor: Color) {
+    Surface(modifier = modifier, color = Panel, shape = RoundedCornerShape(8.dp)) {
+        Column(Modifier.padding(horizontal = 7.dp, vertical = 10.dp)) {
+            Text(label, color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(value?.let { fmt.format(it) } ?: "—", color = valueColor, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+        }
+    }
+}
+
+@Composable private fun CandleChart(data: List<Candle>, indicators: Set<String>) {
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var panFraction by remember { mutableFloatStateOf(0f) }
+    Canvas(Modifier.fillMaxSize().padding(8.dp).pointerInput(Unit) {
+        detectTransformGestures { _, pan, zoomChange, _ ->
+            val nextZoom = (zoom * zoomChange).coerceIn(1f, 6f)
+            zoom = nextZoom
+            if (nextZoom <= 1.001f) panFraction = 0f
+            else panFraction = (panFraction - pan.x / (size.width.coerceAtLeast(1).toFloat() * 2f)).coerceIn(0f, 1f)
+        }
+    }) {
+        if (data.isEmpty()) return@Canvas
+        val count = (data.size / zoom).toInt().coerceIn(min(12, data.size), data.size)
+        val maxStart = (data.size - count).coerceAtLeast(0)
+        val start = (panFraction * maxStart).toInt().coerceIn(0, maxStart)
+        val visible = data.subList(start, start + count)
+        val axisWidth = 66f
+        val plotWidth = (size.width - axisWidth).coerceAtLeast(1f)
+        val topBottom = size.height * 0.72f
+        val minP = visible.minOf { it.low }; val maxP = visible.maxOf { it.high }
+        val range = (maxP - minP).takeIf { it > 0 } ?: maxP.coerceAtLeast(1.0) * 0.001
+        val maxV = visible.maxOf { it.volume }.takeIf { it > 0 } ?: 1.0
+        val step = plotWidth / visible.size
+        val bodyW = max(2f, step * 0.58f)
+        fun y(price: Double) = topBottom - ((price - minP) / range).toFloat() * (topBottom - 12f)
+
+        // Sayısal fiyat ekseni ve yatay kılavuz çizgileri
+        val labelPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.LTGRAY
+            textSize = 25f
+            textAlign = android.graphics.Paint.Align.RIGHT
+        }
+        for (i in 0..4) {
+            val fraction = i / 4f
+            val py = 8f + fraction * (topBottom - 8f)
+            val price = maxP - fraction * range
+            drawLine(Color(0xFF383838), Offset(0f, py), Offset(plotWidth, py), strokeWidth = 0.7f)
+            drawContext.canvas.nativeCanvas.drawText(fmt.format(price), size.width - 2f, py + 8f, labelPaint)
+        }
+        for (i in visible.indices) {
+            val c = visible[i]; val x = step * i + step / 2f
+            val color = if (c.close >= c.open) Green else Red
+            drawLine(color, Offset(x, y(c.high)), Offset(x, y(c.low)), strokeWidth = 1.5f)
+            val y1 = y(max(c.open, c.close)); val y2 = y(min(c.open, c.close))
+            drawRect(color, Offset(x - bodyW / 2f, y1), androidx.compose.ui.geometry.Size(bodyW, max(2f, y2 - y1)))
+            val vh = (c.volume / maxV).toFloat() * (size.height - topBottom - 5f)
+            drawRect(color.copy(alpha = 0.45f), Offset(x - bodyW / 2f, size.height - vh), androidx.compose.ui.geometry.Size(bodyW, vh))
+        }
+        fun ema(period: Int): List<Double> {
+            val k = 2.0 / (period + 1.0); val out = mutableListOf<Double>()
+            visible.forEachIndexed { i, candle -> out.add(if (i == 0) candle.close else candle.close * k + out.last() * (1.0 - k)) }
+            return out
+        }
+        fun drawLineSeries(values: List<Double>, stroke: Color) {
+            for (i in 1 until values.size) {
+                val x1 = step * (i - 1) + step / 2f; val x2 = step * i + step / 2f
+                drawLine(stroke, Offset(x1, y(values[i - 1])), Offset(x2, y(values[i])), strokeWidth = 1.8f)
+            }
+        }
+        if ("EMA 9" in indicators) drawLineSeries(ema(9), Color(0xFF42A5F5))
+        if ("EMA 20" in indicators) drawLineSeries(ema(20), Yellow)
+        if ("EMA 50" in indicators) drawLineSeries(ema(50), Color(0xFFAB7CFF))
+        if ("EMA 200" in indicators) drawLineSeries(ema(200), Color(0xFFFF8A65))
+        fun sma(period: Int): List<Double> = visible.indices.map { i -> visible.subList(max(0, i - period + 1), i + 1).map { it.close }.average() }
+        if ("SMA 20" in indicators) drawLineSeries(sma(20), Color(0xFF80CBC4))
+        if ("SMA 50" in indicators) drawLineSeries(sma(50), Color(0xFFFFD180))
+        if ("VWAP" in indicators) {
+            var pv = 0.0; var vol = 0.0; val vals = mutableListOf<Double>()
+            visible.forEach { c -> val typical = (c.high + c.low + c.close) / 3.0; pv += typical * c.volume; vol += c.volume; vals.add(if (vol > 0) pv / vol else typical) }
+            drawLineSeries(vals, Color(0xFF00BCD4))
+        }
+        if ("Bollinger" in indicators && visible.size >= 20) {
+            val upper = mutableListOf<Double>(); val lower = mutableListOf<Double>()
+            visible.indices.forEach { i ->
+                val slice = visible.subList(max(0, i - 19), i + 1).map { it.close }
+                val avg = slice.average(); val sd = kotlin.math.sqrt(slice.map { (it - avg) * (it - avg) }.average())
+                upper.add(avg + 2 * sd); lower.add(avg - 2 * sd)
+            }
+            drawLineSeries(upper, Color(0xFFCE93D8)); drawLineSeries(lower, Color(0xFFCE93D8))
+        }
+    }
+}
+
+private fun calculateRsi(closes: List<Double>): Double {
+    if (closes.size < 15) return -1.0
+    val changes = closes.zipWithNext { a, b -> b - a }.takeLast(14)
+    val gain = changes.filter { it > 0 }.sum() / 14.0
+    val loss = -changes.filter { it < 0 }.sum() / 14.0
+    if (loss == 0.0) return 100.0
+    val rs = gain / loss
+    return 100.0 - (100.0 / (1.0 + rs))
+}
+
+private fun fetchKlines(symbol: String, interval: String, limit: Int = 100): List<Candle> {
+    val url = URL("https://data-api.binance.vision/api/v3/klines?symbol=$symbol&interval=$interval&limit=$limit")
+    val conn = (url.openConnection() as java.net.HttpURLConnection).apply { connectTimeout = 12000; readTimeout = 12000; requestMethod = "GET" }
+    val text = conn.inputStream.bufferedReader().use { it.readText() }; conn.disconnect()
+    val arr = JSONArray(text); val out = mutableListOf<Candle>()
+    for (i in 0 until arr.length()) { val row = arr.getJSONArray(i); out.add(Candle(row.getString(1).toDouble(), row.getString(2).toDouble(), row.getString(3).toDouble(), row.getString(4).toDouble(), row.getString(5).toDouble())) }
+    return out
+}
+
+internal fun fetchCoins(): List<Coin> {
+    val url = URL("https://data-api.binance.vision/api/v3/ticker/24hr")
+    val conn = (url.openConnection() as java.net.HttpURLConnection).apply { connectTimeout = 12000; readTimeout = 12000; requestMethod = "GET" }
+    val text = conn.inputStream.bufferedReader().use { it.readText() }; conn.disconnect()
+    val arr = JSONArray(text); val result = mutableListOf<Coin>()
+    for (i in 0 until arr.length()) {
+        val o = arr.getJSONObject(i); val symbol = o.optString("symbol")
+        if (!symbol.endsWith("USDT") || symbol.contains("UPUSDT") || symbol.contains("DOWNUSDT") || symbol.contains("BULLUSDT") || symbol.contains("BEARUSDT")) continue
+        val price = o.optString("lastPrice").toDoubleOrNull() ?: continue
+        val change = o.optString("priceChangePercent").toDoubleOrNull() ?: 0.0
+        val volume = o.optString("quoteVolume").toDoubleOrNull() ?: 0.0
+        if (price <= 0) continue
+        val momentum = ((change + 5.0) / 15.0 * 55.0).toInt().coerceIn(0, 55)
+        val liquidity = (min(1.0, volume / 20_000_000.0) * 30.0).toInt()
+        val stability = if (kotlin.math.abs(change) < 12) 15 else 5
+        result.add(Coin(symbol, price, change, volume, (momentum + liquidity + stability).coerceIn(0, 100)))
+    }
+    return result.sortedByDescending { it.score }
+}
