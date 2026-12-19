@@ -1,4 +1,4 @@
-```yaml
+
 name: Build KriptoTradePro Update APK
 
 on:
@@ -47,4 +47,4 @@ jobs:
           name: KriptoTradePro-2.9.36-update
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
-```
+
