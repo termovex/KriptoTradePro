@@ -1,4 +1,4 @@
-name: Build Android APK
+name: Build KriptoTradePro Update APK
 on:
   workflow_dispatch:
   push:
@@ -12,13 +12,25 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: android-actions/setup-android@v3
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Build debug APK
-        run: gradle :app:assembleDebug
-      - name: Upload APK
+      - name: Prepare permanent signing key
+        env:
+          KTP_KEYSTORE_BASE64: ${{ secrets.KTP_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KTP_KEYSTORE_BASE64" || (echo "Missing GitHub secret KTP_KEYSTORE_BASE64" && exit 1)
+          echo "$KTP_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/kriptotradepro-release.jks"
+      - name: Build signed update APK
+        env:
+          KTP_KEYSTORE_PATH: ${{ runner.temp }}/kriptotradepro-release.jks
+          KTP_KEYSTORE_PASSWORD: ${{ secrets.KTP_KEYSTORE_PASSWORD }}
+          KTP_KEY_ALIAS: ${{ secrets.KTP_KEY_ALIAS }}
+          KTP_KEY_PASSWORD: ${{ secrets.KTP_KEY_PASSWORD }}
+        run: gradle :app:assembleRelease
+      - name: Upload update APK
         uses: actions/upload-artifact@v4
         with:
-          name: KriptoTradePro-Paribu-Portfolio-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: KriptoTradePro-2.9.36-update
+          path: app/build/outputs/apk/release/app-release.apk
