@@ -1,5 +1,5 @@
-
-name: Build KriptoTradePro Update APK
+```yaml
+name: Build KriptoTradePro 3.4 Akilli Bot
 
 on:
   workflow_dispatch:
@@ -11,40 +11,31 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout source
+      - name: Kaynak kodunu al
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
+      - name: Java 17 kur
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle
+      - name: Gradle kur
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Prepare permanent signing key
-        env:
-          KTP_KEYSTORE_BASE64: ${{ secrets.KTP_KEYSTORE_BASE64 }}
+      - name: APK olustur
+        run: gradle :app:assembleDebug
+
+      - name: APK dosyasini kontrol et
         run: |
-          test -n "$KTP_KEYSTORE_BASE64" || (echo "Missing GitHub secret KTP_KEYSTORE_BASE64" && exit 1)
-          echo "$KTP_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/kriptotradepro-release.jks"
-          test -s "$RUNNER_TEMP/kriptotradepro-release.jks"
+          ls -lah app/build/outputs/apk/debug/
+          test -f app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Build signed update APK
-        env:
-          KTP_KEYSTORE_PATH: ${{ runner.temp }}/kriptotradepro-release.jks
-          KTP_KEYSTORE_PASSWORD: ${{ secrets.KTP_KEYSTORE_PASSWORD }}
-          KTP_KEY_ALIAS: ${{ secrets.KTP_KEY_ALIAS }}
-          KTP_KEY_PASSWORD: ${{ secrets.KTP_KEY_PASSWORD }}
-        run: gradle :app:assembleRelease
-
-      - name: Upload update APK
+      - name: APK yukle
         uses: actions/upload-artifact@v4
         with:
-          name: KriptoTradePro-2.9.36-update
-          path: app/build/outputs/apk/release/app-release.apk
+          name: KriptoTradePro-3.4-Akilli-Bot
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-
